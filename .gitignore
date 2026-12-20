@@ -1,0 +1,12 @@
+# Local dependencies and build/release artifacts
+node_modules/
+release/
+
+# Local research copies, including third-party projects
+research/
+
+# Logs, exported diagnostics, and browser profiles
+*.log
+*.har
+.edge-profile/
+__pycache__/

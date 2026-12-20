@@ -47,9 +47,9 @@ npm run check
 
 ## 许可与致谢
 
-本项目以 **MIT License** 发布，详见 [LICENSE](LICENSE)。
+本项目以 **MIT License** 发布，详见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-- [HUST-Course-Helper](https://github.com/Ozqi/HUST-Course-Helper)：作者 DavLiu，脚本头部声明 `@license MIT`。本项目的秒刷思路参考并改编了它的播放器完成机制，已在 [LICENSE](LICENSE) 中保留其署名和 MIT 许可。
+- [HUST-Course-Helper](https://github.com/Ozqi/HUST-Course-Helper)：作者 DavLiu，脚本头部声明 `@license MIT`。本项目的秒刷思路参考并改编了它的播放器完成机制，已保留其署名和 MIT 许可全文。
 - [ai-quiz-helper](https://github.com/shakl320/ai-quiz-helper)：采用自定义《答题助手（AI Quiz Helper）非商业许可证 1.0》，允许在非商业目的下使用、修改和再分发，但要求保留署名、注明修改并随附许可，禁止未经书面许可的商业使用。本项目仅借鉴其严格校验模型输出、不猜测加密字体等通用思路，**未复制、修改或包含其源代码、素材或运行时依赖**，因此本项目原创部分采用 MIT 许可。
 
 ## 免责声明

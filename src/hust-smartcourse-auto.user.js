@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         HUST SmartCourse 自动学习助手
 // @namespace    local.hust-smartcourse.autostudy
-// @version      1.2.1
-// @description  仅用于 smartcourse.hust.edu.cn：正常播放或可选秒刷视频、AI 作答客观题、确认原生提交、进入下一节，并保存可导出的脱敏诊断日志。
+// @version      1.3.0
+// @description  仅用于 smartcourse.hust.edu.cn：正常播放或可选秒刷视频、AI 作答客观题与填空题、确认原生提交、进入下一节，并保存可导出的脱敏诊断日志。
 // @author       eightpanda32 and contributors
 // @license      MIT
 // @homepageURL  https://github.com/eightpanda32/hust-smartcourse-auto
@@ -22,7 +22,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.2.1';
+  const VERSION = '1.3.0';
   const TARGET_HOST = 'smartcourse.hust.edu.cn';
   const TARGET_PREFIX = '/mooc-smartcourse/mycourse/';
   const CONFIG_KEY = 'hust-smartcourse-auto.config.v1';
@@ -256,18 +256,24 @@
 
   function buildMessages(questions, previousReply, problem) {
     const system = [
-      '你是严谨的课程客观题答题助手。仅根据题目与选项选择最可能的答案。',
+      '你是严谨的课程客观题答题助手。仅根据题目、选项与题干填写最可能的答案。',
       '只输出一个合法 JSON 对象，不要 Markdown 代码块，不要解释。',
-      'JSON 格式必须为 {"answers":[{"id":"题目id","choices":["A"]}]}。',
-      '每个题目 id 必须出现一次；choices 中的字母必须来自该题选项。',
-      '单选题和判断题恰好一个字母；多选题至少一个字母且只能使用该题选项字母。'
+      'JSON 格式必须为 {"answers":[{"id":"题目id","choices":["A"]},{"id":"填空题id","blanks":["第1空答案","第2空答案"]}]}。',
+      '每个题目 id 必须出现一次。选择题用 choices，其中的字母必须来自该题选项；单选题和判断题恰好一个字母，多选题至少一个字母。',
+      '填空题用 blanks，必须是与 blankCount 等长的字符串数组，按空位顺序给出每个空最可能的简短标准答案；不要写选项字母，不要添加空号、序号或解释。'
     ].join('\n');
-    const payload = questions.map(q => ({
+    const payload = questions.map(q => q.kind === 'fill' ? {
+      id: q.qid,
+      type: '填空题',
+      stem: q.stem,
+      blankCount: q.blanks.length,
+      blanks: q.blanks.map((blank, index) => ({ index: index + 1, hint: blank.label }))
+    } : {
       id: q.qid,
       type: q.kind === 'multi' ? '多选题' : (q.typeLabel || '单选题'),
       stem: q.stem,
       options: q.options.map(o => ({ letter: o.letter, text: o.text }))
-    }));
+    });
     const user = '请解答以下题目，并严格按系统指定的 JSON 格式返回：\n' + JSON.stringify(payload);
     const messages = [
       { role: 'system', content: system },
@@ -323,6 +329,29 @@
     for (const q of questions) {
       const item = byId.get(String(q.qid));
       if (!item) throw new UserFacingError('模型漏答了题目 ' + q.qid + '。', 'AI_FORMAT');
+      if (q.kind === 'fill') {
+        let rawBlanks = item.blanks;
+        if (rawBlanks == null) rawBlanks = item.answer;
+        if (rawBlanks == null) rawBlanks = item.answers;
+        if (!Array.isArray(rawBlanks)) {
+          throw new UserFacingError('填空题 ' + q.qid + ' 的 blanks 不是数组。', 'AI_FORMAT');
+        }
+        if (rawBlanks.length !== q.blanks.length) {
+          throw new UserFacingError('填空题 ' + q.qid + ' 有 ' + q.blanks.length + ' 个空，但模型返回了 ' + rawBlanks.length + ' 个答案。', 'AI_FORMAT');
+        }
+        const values = rawBlanks.map((value, index) => {
+          if (typeof value !== 'string') {
+            throw new UserFacingError('填空题 ' + q.qid + ' 第 ' + (index + 1) + ' 空的答案不是字符串。', 'AI_FORMAT');
+          }
+          const text = value.trim();
+          if (!text) {
+            throw new UserFacingError('填空题 ' + q.qid + ' 第 ' + (index + 1) + ' 空的答案是空的。', 'AI_FORMAT');
+          }
+          return text;
+        });
+        result.set(q.qid, values);
+        continue;
+      }
       let rawChoices = item.choices;
       if (rawChoices == null) rawChoices = item.answer;
       if (rawChoices == null) rawChoices = item.answers;
@@ -1012,29 +1041,58 @@
     }
     const questions = [];
     const ids = new Set();
+    const editorIds = new Set();
     for (let index = 0; index < questionEls.length; index++) {
       const el = questionEls[index];
       const optionEls = [...el.querySelectorAll('li[qid]')];
-      if (!optionEls.length) throw new QuizFormatError('第 ' + (index + 1) + ' 题没有可识别的选项。', 'QUIZ_FORMAT');
-      const qid = cleanText(optionEls[0].getAttribute('qid'));
+      const typeInput = el.querySelector('input[id^="answertype"]');
+      const qid = cleanText(typeInput && typeInput.id
+        ? typeInput.id.replace(/^answertype/, '')
+        : (optionEls[0] ? optionEls[0].getAttribute('qid') : ''));
       if (!qid || ids.has(qid)) throw new QuizFormatError('第 ' + (index + 1) + ' 题的题目 ID 缺失或重复。', 'QUIZ_FORMAT');
       ids.add(qid);
-      const typeInput = doc.getElementById('answertype' + qid);
-      const answerInput = doc.getElementById('answer' + qid);
-      if (!typeInput || !answerInput) throw new QuizFormatError('第 ' + (index + 1) + ' 题缺少平台答案字段。', 'QUIZ_FORMAT');
-      const typeCode = Number(typeInput.value);
-      let kind = 'unsupported';
-      let typeLabel = typeCode === 0 ? '单选题' : typeCode === 1 ? '多选题' : typeCode === 3 ? '判断题' : ('题型' + typeCode);
-      if (typeCode === 0 || typeCode === 3) kind = 'single';
-      else if (typeCode === 1) kind = 'multi';
       const titleEl = el.querySelector('.fontLabel') || el.querySelector('.Zy_TItle');
       const rawTitle = cleanText(titleEl ? titleEl.textContent : '');
       const tm = rawTitle.match(/^【([^】]{1,20})】/);
-      if (tm && tm[1]) typeLabel = tm[1];
       const stem = rawTitle
         .replace(/^【[^】]{1,20}】\s*/, '')
         .replace(/\s*[（(]\s*\d+(?:\.\d+)?\s*分\s*[）)]\s*$/, '')
         .trim() || ('第 ' + (index + 1) + ' 题');
+      if (!typeInput) throw new QuizFormatError('第 ' + (index + 1) + ' 题缺少平台题型字段。', 'QUIZ_FORMAT');
+      const typeCode = Number(typeInput.value);
+      let typeLabel = typeCode === 0 ? '单选题' : typeCode === 1 ? '多选题' : typeCode === 3 ? '判断题' : (typeCode === 2 ? '填空题' : ('题型' + typeCode));
+      if (tm && tm[1]) typeLabel = tm[1];
+      if (typeCode === 2) {
+        const blankEls = [...el.querySelectorAll('.blankItemDiv')];
+        if (!blankEls.length) throw new QuizFormatError('第 ' + (index + 1) + ' 题是填空题，但没有找到可填写的空位。', 'QUIZ_FORMAT');
+        const blanks = blankEls.map((blankEl, blankIndex) => {
+          const field = blankEl.querySelector('textarea[id^="answerEditor"]') || blankEl.querySelector('textarea');
+          if (!field || !field.id) throw new QuizFormatError('第 ' + (index + 1) + ' 题第 ' + (blankIndex + 1) + ' 空缺少富文本编辑器。', 'QUIZ_FORMAT');
+          if (editorIds.has(field.id)) throw new QuizFormatError('第 ' + (index + 1) + ' 题第 ' + (blankIndex + 1) + ' 空的编辑器 ID 重复：' + field.id, 'QUIZ_FORMAT');
+          editorIds.add(field.id);
+          const labelEl = blankEl.querySelector('.tiankong');
+          const label = cleanText(labelEl ? labelEl.textContent : '').replace(/[：:]\s*$/, '') || ('第' + (blankIndex + 1) + '空');
+          return { index: blankIndex, label, editorId: field.id, textarea: field };
+        });
+        const blankKey = blanks.map(b => b.editorId + '@' + b.label).join('|');
+        const fillStem = stem + '\u0000' + blanks.map(b => b.label).join('|') + '\u0000' + typeCode;
+        let fillHash = 2166136261;
+        for (let i = 0; i < fillStem.length; i++) {
+          fillHash ^= fillStem.charCodeAt(i);
+          fillHash = Math.imul(fillHash, 16777619);
+        }
+        questions.push({
+          index, qid, typeCode, typeLabel, kind: 'fill', stem, blanks,
+          answerInput: null, typeInput, signature: qid + '|' + fillHash.toString(16) + '|' + blankKey
+        });
+        continue;
+      }
+      if (!optionEls.length) throw new QuizFormatError('第 ' + (index + 1) + ' 题没有可识别的选项。', 'QUIZ_FORMAT');
+      const answerInput = el.querySelector('input[id="answer' + qid + '"]') || doc.getElementById('answer' + qid);
+      if (!answerInput) throw new QuizFormatError('第 ' + (index + 1) + ' 题缺少平台答案字段。', 'QUIZ_FORMAT');
+      let kind = 'unsupported';
+      if (typeCode === 0 || typeCode === 3) kind = 'single';
+      else if (typeCode === 1) kind = 'multi';
       const options = [];
       const letters = new Set();
       for (const li of optionEls) {
@@ -1076,11 +1134,138 @@
     return String(value == null ? '' : value).toUpperCase().replace(/[^A-Z]/g, '').split('').sort().join('');
   }
 
+  function fillHtmlFromText(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;')
+      .replace(/\r?\n/g, '<br>');
+  }
+
+  function fillComparableText(doc, value) {
+    const holder = doc.createElement('div');
+    holder.innerHTML = String(value == null ? '' : value);
+    for (const node of [...holder.querySelectorAll('script,style')]) node.remove();
+    return String(holder.textContent || '').replace(/[\u200b-\u200d\ufeff]/g, '').replace(/\s+/g, '');
+  }
+
+  function getFillEditor(doc, blank) {
+    const win = pageWindowOf(doc);
+    const UE = win && win.UE;
+    if (!UE || typeof UE.getEditor !== 'function') return null;
+    let editor;
+    try {
+      // UEditor keeps its instances private; getEditor(id) returns the one initialized by the platform.
+      editor = UE.getEditor(blank.editorId);
+    } catch (_) {
+      return null;
+    }
+    if (!editor || !editor.isReady || typeof editor.getContent !== 'function' || typeof editor.setContent !== 'function') return null;
+    return editor;
+  }
+
+  function waitForFillEditor(doc, q, blank, timeoutMs) {
+    const started = Date.now();
+    return new Promise((resolve, reject) => {
+      const check = () => {
+        const editor = getFillEditor(doc, blank);
+        if (editor) {
+          resolve(editor);
+          return;
+        }
+        if (Date.now() - started >= timeoutMs) {
+          reject(new UserFacingError('第 ' + (q.index + 1) + ' 题第 ' + (blank.index + 1) + ' 空的富文本编辑器尚未就绪，未提交。', 'QUIZ_FILL', {
+            phase: 'wait-editor', qid: q.qid, questionIndex: q.index, blankIndex: blank.index, editorId: blank.editorId
+          }));
+          return;
+        }
+        setTimeout(check, 50);
+      };
+      check();
+    });
+  }
+
+  function validateFillAnswer(q, wanted) {
+    if (!Array.isArray(wanted) || wanted.length !== q.blanks.length) {
+      throw new QuizFormatError('第 ' + (q.index + 1) + ' 题填空题应有 ' + q.blanks.length + ' 个答案，已停止作答。', 'QUIZ_FORMAT');
+    }
+    return wanted.map((value, blankIndex) => {
+      if (typeof value !== 'string' || !value.trim()) {
+        throw new QuizFormatError('第 ' + (q.index + 1) + ' 题第 ' + (blankIndex + 1) + ' 空的答案缺失或为空，已停止作答。', 'QUIZ_FORMAT');
+      }
+      return value.trim();
+    });
+  }
+
+  function fillError(q, blank, phase, message, actual) {
+    const excerpt = cleanText(String(actual == null ? '' : actual)).slice(0, 60);
+    return new UserFacingError('第 ' + (q.index + 1) + ' 题第 ' + (blank.index + 1) + ' 空' + message +
+      (excerpt ? '（实际读到“' + excerpt + '”）' : '') + '，已停止提交。', 'QUIZ_FILL', {
+      phase, qid: q.qid, questionIndex: q.index, blankIndex: blank.index, editorId: blank.editorId
+    });
+  }
+
+  function verifyFillAnswers(doc, q, wanted) {
+    const expected = validateFillAnswer(q, wanted);
+    for (let blankIndex = 0; blankIndex < q.blanks.length; blankIndex++) {
+      const blank = q.blanks[blankIndex];
+      const editor = getFillEditor(doc, blank);
+      if (!editor) throw fillError(q, blank, 'verify-editor', '的富文本编辑器在回读时不可用');
+      let raw;
+      try {
+        raw = editor.getContent();
+      } catch (err) {
+        throw fillError(q, blank, 'verify-content', '回读失败：' + (err && err.message ? err.message : '未知错误'));
+      }
+      const actual = fillComparableText(doc, raw);
+      const target = fillComparableText(doc, expected[blankIndex]);
+      if (!actual || actual !== target) throw fillError(q, blank, 'verify-content', '的编辑器回读与 AI 答案不一致', raw);
+      const textarea = blank.textarea && blank.textarea.isConnected ? blank.textarea : doc.getElementById(blank.editorId);
+      if (!textarea || typeof textarea.value !== 'string') throw fillError(q, blank, 'verify-textarea', '缺少提交用的文本框');
+      if (fillComparableText(doc, textarea.value) !== target) {
+        throw fillError(q, blank, 'verify-textarea', '的提交文本框内容与编辑器不一致', textarea.value);
+      }
+    }
+  }
+
+  async function fillBlankQuestions(doc, questions, answerMap) {
+    for (const q of questions) {
+      if (q.kind !== 'fill') continue;
+      const wanted = validateFillAnswer(q, answerMap.get(q.qid));
+      for (let blankIndex = 0; blankIndex < q.blanks.length; blankIndex++) {
+        const blank = q.blanks[blankIndex];
+        const editor = await waitForFillEditor(doc, q, blank, 5000);
+        try {
+          editor.setContent(fillHtmlFromText(wanted[blankIndex]));
+          // The platform serializes the original textarea. UEditor normally auto-syncs it; make the
+          // public sync explicit and verify that value too, because native validation reads the editor.
+          if (typeof editor.sync === 'function') {
+            try { editor.sync(); } catch (_) { /* Verified and synchronized below. */ }
+          }
+          const raw = editor.getContent();
+          const actual = fillComparableText(doc, raw);
+          const target = fillComparableText(doc, wanted[blankIndex]);
+          if (!actual || actual !== target) throw fillError(q, blank, 'write-content', '写入后回读与 AI 答案不一致', raw);
+          const textarea = blank.textarea || doc.getElementById(blank.editorId);
+          if (!textarea || typeof textarea.value !== 'string') throw fillError(q, blank, 'write-textarea', '缺少提交用的文本框');
+          textarea.value = raw;
+          if (fillComparableText(doc, textarea.value) !== target) throw fillError(q, blank, 'write-textarea', '同步到提交文本框后校验未通过', textarea.value);
+        } catch (err) {
+          if (err instanceof UserFacingError) throw err;
+          throw fillError(q, blank, 'write-content', '写入富文本编辑器时出错：' + (err && err.message ? err.message : '未知错误'));
+        }
+      }
+    }
+  }
+
   function applyAnswers(doc, questions, answerMap) {
     if (questions.some(q => q.kind === 'unsupported')) {
       throw new QuizFormatError('包含暂不支持的题型，已停止作答。', 'QUIZ_FORMAT');
     }
     for (const q of questions) {
+      if (q.kind === 'fill') validateFillAnswer(q, answerMap.get(q.qid));
+    }
+    for (const q of questions) {
+      if (q.kind === 'fill') continue;
       const wanted = answerMap.get(q.qid);
       if (!Array.isArray(wanted) || !wanted.length) {
         throw new QuizFormatError('第 ' + (q.index + 1) + ' 题缺少可填写的答案。', 'QUIZ_FORMAT');
@@ -1106,6 +1291,7 @@
         throw new UserFacingError('第 ' + (q.index + 1) + ' 题填答校验未通过（页面答案为“' + (hidden || '空') + '”），已停止提交。', 'QUIZ_FILL');
       }
     }
+    if (questions.some(q => q.kind === 'fill')) return fillBlankQuestions(doc, questions, answerMap);
   }
 
   function getFormSignature(questions) {
@@ -2434,7 +2620,7 @@
               elapsedMs: this.now() - loadStarted,
               questionCount: questions.length,
               kinds: questions.map(q => q.kind).slice(0, 80),
-              types: questions.map(q => q.type).slice(0, 80)
+              types: questions.map(q => q.typeCode).slice(0, 80)
             });
             break;
           } catch (err) {
@@ -2502,11 +2688,28 @@
       this.phase = 'answering';
       this.status = 'AI 已返回答案，正在填答并核对…';
       this.emit(true);
-      applyAnswers(workDoc, questions, answers);
-      this.log('已填答 ' + questions.length + ' 题，并通过页面选项与隐藏答案字段双重校验。');
-      this.diag('info', 'QUIZ_FILLED', '已填答并通过页面选项与隐藏字段校验。', {
+      const fillCount = questions.filter(q => q.kind === 'fill').length;
+      if (fillCount) {
+        this.diag('info', 'QUIZ_FILL_START', '开始填写并回读填空题富文本编辑器。', {
+          jobid, questionCount: questions.length, fillQuestionCount: fillCount,
+          blankCount: questions.reduce((sum, q) => sum + (q.blanks ? q.blanks.length : 0), 0)
+        });
+      }
+      try {
+        await applyAnswers(workDoc, questions, answers);
+      } catch (err) {
+        this.diag('error', 'QUIZ_FILL_ERROR', '填写答案或回读校验失败，尚未点击提交。', {
+          jobid, elapsedMs: this.now() - loadStarted, error: this.errorDetails(err)
+        });
+        throw err;
+      }
+      this.log('已填答 ' + questions.length + ' 题' + (fillCount ? '（含填空题）' : '') + '，并通过页面回读校验。');
+      this.diag('info', 'QUIZ_FILLED', '已填答并通过页面回读校验。', {
         jobid, questionCount: questions.length,
-        answers: questions.map(q => ({ qid: q.qid, type: q.type, selected: (answers.get(q.qid) || []).slice() })).slice(0, 80)
+        fillQuestionCount: fillCount,
+        answers: questions.map(q => q.kind === 'fill'
+          ? { qid: q.qid, kind: q.kind, typeCode: q.typeCode, filledBlanks: q.blanks.length }
+          : { qid: q.qid, kind: q.kind, typeCode: q.typeCode, selected: (answers.get(q.qid) || []).slice() }).slice(0, 80)
       });
       if (!(await this.waitWhile(token, 250))) return;
       if (!this.running || token !== this.runToken) return;
@@ -2514,10 +2717,18 @@
       const verifyCards = this.cardsDocument();
       const verifyTask = findTaskByJob(verifyCards, jobid);
       const verifyDoc = findWorkDocument(verifyCards, verifyTask && verifyTask.iframe);
-      if (!verifyDoc || getFormSignature(extractQuestions(verifyDoc)) !== formSignature) {
+      if (!verifyDoc) {
         throw new UserFacingError('填答后页面结构发生变化，已停止提交。', 'QUIZ_CHANGED');
       }
-      for (const q of questions) {
+      const verifyQuestions = extractQuestions(verifyDoc);
+      if (getFormSignature(verifyQuestions) !== formSignature) {
+        throw new UserFacingError('填答后页面结构发生变化，已停止提交。', 'QUIZ_CHANGED');
+      }
+      for (const q of verifyQuestions) {
+        if (q.kind === 'fill') {
+          verifyFillAnswers(verifyDoc, q, answers.get(q.qid));
+          continue;
+        }
         const freshSelected = (() => {
           try { return currentSelected(q); } catch (_) { return []; }
         })();
@@ -3063,6 +3274,7 @@
     findTaskByJob,
     extractQuestions,
     applyAnswers,
+    verifyFillAnswers,
     currentSelected,
     normalizeAnswerString,
     getFormSignature,

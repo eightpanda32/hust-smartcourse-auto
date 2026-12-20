@@ -1,6 +1,6 @@
 {
 	"name": "hust-smartcourse-auto",
-	"version": "1.2.1",
+	"version": "1.3.0",
 	"private": true,
 	"description": "HUST SmartCourse 自动学习油猴脚本",
 	"license": "MIT",
@@ -9,7 +9,7 @@
 		"url": "https://github.com/eightpanda32/hust-smartcourse-auto.git"
 	},
 	"scripts": {
-		"test": "node tests/core.test.cjs",
+		"test": "node tests/core.test.cjs && node tests/fill.test.cjs",
 		"check": "node --check src/hust-smartcourse-auto.user.js"
 	},
 	"devDependencies": {

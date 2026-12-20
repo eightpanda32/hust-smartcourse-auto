@@ -93,11 +93,8 @@ function createQuiz(html, defs) {
 }
 
 function realOfflineWorkFile() {
-  const candidates = [
-    'D:/文件目录/下载/学生学习页面_files/work.html',
-    process.env.HUST_OFFLINE_WORK_HTML || ''
-  ];
-  return candidates.find(file => file && fs.existsSync(file)) || '';
+  const file = process.env.HUST_OFFLINE_WORK_HTML || '';
+  return file && fs.existsSync(file) ? file : '';
 }
 
 test('目标站点和配置校验只允许指定 HTTPS 学习页，且倍速受平台范围限制', () => {
@@ -161,7 +158,7 @@ test('按真实页面字段提取单选、多选、判断，并拒绝未知题�
   assert.equal(questions[0].stem, '第一道单选题');
   assert.deepEqual(questions[1].options.map(o => o.text), ['多选甲', '多选乙', '多选丙', '多选丁']);
   assert.deepEqual(questions[2].options.map(o => o.letter), ['A', 'B']);
-  const bad = createQuiz(quizHtml([{ qid: '201', type: 2, label: '简答题', stem: '主观题', handler: 'single', options: ['甲', '乙'] }]), [{ qid: '201', handler: 'single' }]);
+  const bad = createQuiz(quizHtml([{ qid: '201', type: 4, label: '简答题', stem: '主观题', handler: 'single', options: ['甲', '乙'] }]), [{ qid: '201', handler: 'single' }]);
   assert.equal(lib.extractQuestions(bad.doc)[0].kind, 'unsupported');
   const badHandler = createQuiz(quizHtml([{ qid: '202', type: 0, label: '单选题', stem: '协议不一致', handler: 'multi', options: ['甲', '乙'] }]), [{ qid: '202', handler: 'multi' }]);
   assert.equal(lib.extractQuestions(badHandler.doc)[0].kind, 'unsupported');
@@ -198,7 +195,7 @@ test('填答使用页面原生点击，更新选项与隐藏字段；会纠正�
   assert.throws(() => lib.applyAnswers(doc, questions, answers), /填答校验未通过/);
 });
 
-test('离线真实答题快照：提取 5 道题的题干/选项，并用原站 addChoice 完成填答', t => {
+test('可选真实答题快照：提取题目的题干/选项，并用原站 addChoice 完成填答', t => {
   const file = realOfflineWorkFile();
   if (!file) {
     t.skip('未找到离线 work.html，跳过真实快照回归。');
@@ -216,26 +213,27 @@ test('离线真实答题快照：提取 5 道题的题干/选项，并用原站 
   assert.ok(start > 0 && end > start, '真实快照应包含原站 addChoice/addMultipleChoice');
   window.eval(raw.slice(start, end));
   const questions = lib.extractQuestions(doc);
-  assert.equal(questions.length, 5);
-  assert.ok(questions.every(q => q.kind === 'single' && q.options.length === 4));
-  assert.equal(questions[0].qid, '681045');
-  assert.match(questions[0].stem, /统筹发展和安全|安全/);
-  assert.deepEqual(questions[0].options.map(o => o.letter), ['A', 'B', 'C', 'D']);
-  assert.equal(questions[0].options[1].text, '发展是安全的基础和目的');
+  assert.ok(questions.length > 0);
+  const singles = questions.filter(q => q.kind === 'single');
+  assert.ok(singles.length > 0);
+  assert.ok(singles.every(q => q.options.length === 4));
+  const first = singles[0];
+  assert.ok(first.qid && first.stem);
+  assert.deepEqual(first.options.map(o => o.letter), ['A', 'B', 'C', 'D']);
+  assert.ok(first.options.every(o => o.text));
   // The saved snapshot has inline handlers disabled by outside-only mode; attach the original handler to each option.
   for (const li of doc.querySelectorAll('li[qid]')) {
     li.removeAttribute('onclick');
     li.addEventListener('click', () => window.addChoice(li));
   }
   // Leave a wrong option selected first, then make sure applyAnswers toggles it off and picks the desired option.
-  doc.querySelector('li[qid="681045"] .num_option[data="A"]').click();
-  assert.equal(doc.getElementById('answer681045').value, 'A');
-  const desired = new Map([
-    ['681045', ['C']], ['681046', ['B']], ['681047', ['B']], ['681048', ['B']], ['681049', ['B']]
-  ]);
-  lib.applyAnswers(doc, questions, desired);
-  assert.equal(doc.getElementById('answer681045').value, 'C');
-  for (const q of questions) {
+  const firstChoice = first.options[0].letter;
+  doc.querySelector('li[qid="' + first.qid + '"] .num_option[data="' + firstChoice + '"]').click();
+  assert.equal(doc.getElementById('answer' + first.qid).value, firstChoice);
+  const desired = new Map(singles.map(q => [q.qid, [q.options[q.options.length - 1].letter]]));
+  lib.applyAnswers(doc, singles, desired);
+  assert.equal(doc.getElementById('answer' + first.qid).value, desired.get(first.qid)[0]);
+  for (const q of singles) {
     const got = doc.getElementById('answer' + q.qid).value;
     assert.equal(got, desired.get(q.qid).join(''));
   }
@@ -1195,4 +1193,109 @@ test('面板秒刷复选框：默认不勾选，保存后写入配置，再次�
   lib.createPanel(h2.engine);
   const reopened = h2.doc.getElementById('hust-smartcourse-auto-host').shadowRoot;
   assert.equal(reopened.getElementById('fastVideo').checked, true, '重载页面后应按已保存配置勾选');
+});
+
+function fillOnlyQuizBody() {
+  const blanks = [1, 2, 3].map(index => {
+    const id = 'answerEditor119' + index;
+    return '<div class="blankItemDiv"><span class="tiankong">第' + index + '空：</span>' +
+      '<div class="InpDIV" id="inpDiv119' + index + '"></div><div class="textDIV" style="display:none">' +
+      '<textarea id="' + id + '" name="' + id + '"></textarea></div></div>';
+  }).join('');
+  return '<form id="form1"><div class="TiMu newTiMu" data="2"><div class="Zy_TItle"><i class="fl">1</i>' +
+    '<div class="clearfix fontLabel"><span class="newZy_TItle">【填空题】</span>' +
+    '<p>政治安全，主要是指一个国家由____、____和____为要素组成的政治体系。</p>（10.0分）</div></div>' +
+    blanks + '<input type="hidden" id="answertype119" value="2"></div>' +
+    '<a class="btnSubmit" href="javascript:void(0)">提交</a></form>';
+}
+
+function addFillEngineHarness(h) {
+  h.quizDoc.body.innerHTML = fillOnlyQuizBody();
+  const editors = new Map();
+  // The quiz is in a child frame, so its UEditor global belongs to that frame's window.
+  h.quizDoc.defaultView.UE = { getEditor: id => editors.get(id) || null };
+  for (const textarea of h.quizDoc.querySelectorAll('textarea')) {
+    const editor = {
+      isReady: 1,
+      html: '',
+      ignoreWrites: false,
+      getContent() { return this.html; },
+      setContent(html) { if (!this.ignoreWrites) this.html = '<p>' + html + '</p>'; },
+      sync() { textarea.value = this.getContent(); }
+    };
+    editors.set(textarea.id, editor);
+  }
+  h.quizDoc.querySelector('.btnSubmit').addEventListener('click', () => {
+    h.counters.submit++;
+    // Match the native toadd validation: a blank UEditor blocks submission.
+    for (const editor of editors.values()) {
+      if (!editor.getContent()) throw new Error('native submit saw an unanswered fill blank');
+    }
+    h.pop.style.display = 'block';
+  });
+  return editors;
+}
+
+const fillIntegrationReply = messages => {
+  const payload = JSON.parse(messages[1].content.slice(messages[1].content.indexOf('[')));
+  assert.equal(payload.length, 1);
+  assert.equal(payload[0].type, '填空题');
+  assert.equal(payload[0].blankCount, 3);
+  assert.deepEqual(payload[0].blanks.map(blank => blank.hint), ['第1空', '第2空', '第3空']);
+  return JSON.stringify({ answers: [{ id: payload[0].id, blanks: ['人民安全', '政治安全', '经济安全'] }] });
+};
+
+test('填空题全链路：AI 返回 blanks → UEditor 与文本框同步 → 原生提交确认 → 下一节', async t => {
+  const h = createEngineHarness({ reply: fillIntegrationReply });
+  t.after(() => { try { h.engine.pause('测试清理', 'paused'); } catch (_) {} h.dom.window.close(); });
+  const editors = addFillEngineHarness(h);
+  h.engine.updateConfig({ endpoint: 'https://api.example.test/v1/chat/completions', apiKey: 'sk-test', model: 'test-model' });
+  assert.equal(h.engine.start(), true);
+  await waitFor(() => h.counters.next === 1, '填空题作答、提交并进入下一节', 4000, h.engine);
+  assert.equal(h.media.playCalls, 1);
+  assert.equal(h.counters.request, 1);
+  assert.equal(h.counters.submit, 1);
+  assert.equal(h.counters.confirm, 1);
+  assert.equal(h.counters.next, 1);
+  assert.deepEqual([...editors.values()].map(editor => editor.getContent()), ['<p>人民安全</p>', '<p>政治安全</p>', '<p>经济安全</p>']);
+  assert.deepEqual([...editors.values()].map(editor => editor.html), ['<p>人民安全</p>', '<p>政治安全</p>', '<p>经济安全</p>']);
+  assert.deepEqual([...h.quizDoc.querySelectorAll('textarea')].map(t => t.value), [...editors.values()].map(editor => editor.getContent()));
+  assert.equal(h.cardsDoc.getElementById('quizTask').classList.contains('ans-job-finished'), true);
+  const timeline = h.engine.diagnostics.map(entry => entry.code);
+  for (const expected of ['QUIZ_LOADED', 'AI_ANSWER_ACCEPTED', 'QUIZ_FILL_START', 'QUIZ_FILLED', 'SUBMIT_CLICKED', 'SUBMIT_CONFIRMED', 'OUTCOME_COMPLETED']) {
+    assert.equal(timeline.includes(expected), true, '诊断时间线缺少 ' + expected);
+  }
+  const loaded = h.engine.diagnostics.find(entry => entry.code === 'QUIZ_LOADED');
+  assert.deepEqual(loaded.data.kinds, ['fill']);
+  assert.deepEqual(loaded.data.types, [2]);
+  const filled = h.engine.diagnostics.find(entry => entry.code === 'QUIZ_FILLED');
+  assert.equal(filled.data.fillQuestionCount, 1);
+  assert.deepEqual(filled.data.answers[0], { qid: '119', kind: 'fill', typeCode: 2, filledBlanks: 3 });
+});
+
+test('填空题回读失败：记录 QUIZ_FILL_ERROR 详情，绝不提交或进入下一节', async t => {
+  const h = createEngineHarness({ reply: fillIntegrationReply });
+  t.after(() => { try { h.engine.pause('测试清理', 'paused'); } catch (_) {} h.dom.window.close(); });
+  const editors = addFillEngineHarness(h);
+  editors.get('answerEditor1192').ignoreWrites = true;
+  h.engine.updateConfig({ endpoint: 'https://api.example.test/v1/chat/completions', apiKey: 'sk-test', model: 'test-model' });
+  assert.equal(h.engine.start(), true);
+  await waitFor(() => h.engine.phase === 'error', '填空写入回读失败后停止', 4000, h.engine);
+  assert.equal(h.counters.request, 1);
+  assert.equal(h.counters.submit, 0);
+  assert.equal(h.counters.confirm, 0);
+  assert.equal(h.counters.cancel, 0);
+  assert.equal(h.counters.next, 0);
+  const failure = h.engine.diagnostics.find(entry => entry.code === 'QUIZ_FILL_ERROR');
+  assert.ok(failure, '持久诊断应包含 QUIZ_FILL_ERROR');
+  assert.equal(failure.data.jobid, 'work-101');
+  assert.equal(failure.data.error.code, 'QUIZ_FILL');
+  assert.equal(failure.data.error.details.phase, 'write-content');
+  assert.equal(failure.data.error.details.qid, '119');
+  assert.equal(failure.data.error.details.blankIndex, 1);
+  assert.match(failure.data.error.message, /第 1 题第 2 空/);
+  assert.equal(h.engine.diagnostics.some(entry => entry.code === 'QUIZ_FILLED'), false);
+  assert.match(h.engine.status, /填空|回读|停止/);
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal(h.counters.submit, 0, '失败后不得自动重试提交');
 });

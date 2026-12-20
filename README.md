@@ -1,6 +1,6 @@
 # HUST SmartCourse 自动学习助手（v1.2.1）
 
-本插件完全使用DeepseekAI生成。
+## 注意：本插件完全使用DeepseekAI生成。
 
 一个面向[华中科技大学智慧课程平台](https://smartcourse.hust.edu.cn/mooc-smartcourse/mycourse/)学习页的 Tampermonkey 用户脚本（`@match` 仅限该平台的 `/mooc-smartcourse/mycourse/*`）。默认自动完成 **播放视频 → AI 作答客观题 → 平台原生提交并确认 → 进入下一节**；也可以打开可选的 **秒刷模式**。v1.2.1 已在实际课程中验证成功。
 

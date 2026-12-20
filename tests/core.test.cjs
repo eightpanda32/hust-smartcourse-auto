@@ -117,6 +117,102 @@ test('目标站点和配置校验只允许指定 HTTPS 学习页，且倍速受�
   assert.equal(shown.hasApiKey, true);
 });
 
+test('联网搜索配置：官方模型默认开启，旧配置迁移，非官方或不兼容模型拒绝', () => {
+  const fresh = lib.normalizeConfig({});
+  assert.equal(fresh.endpoint, 'https://api.deepseek.com/chat/completions');
+  assert.equal(fresh.model, 'deepseek-flash');
+  assert.equal(fresh.webSearch, true);
+
+  const legacy = lib.normalizeConfig({ endpoint: 'https://api.deepseek.com/chat/completions', model: 'deepseek-chat' });
+  assert.equal(legacy.model, 'deepseek-flash');
+  assert.equal(legacy.webSearch, true);
+  const explicitOff = lib.normalizeConfig({ endpoint: 'https://api.deepseek.com/chat/completions', model: 'deepseek-chat', webSearch: false });
+  assert.equal(explicitOff.model, 'deepseek-chat');
+  assert.equal(explicitOff.webSearch, false);
+  const custom = lib.normalizeConfig({ endpoint: 'https://example.test/v1/chat/completions', model: 'm' });
+  assert.equal(custom.model, 'm');
+  assert.equal(custom.webSearch, false);
+
+  assert.equal(lib.isDeepSeekOfficialEndpoint('https://api.deepseek.com/chat/completions'), true);
+  assert.equal(lib.isDeepSeekOfficialEndpoint('http://api.deepseek.com/chat/completions'), false);
+  assert.equal(lib.isDeepSeekOfficialEndpoint('https://api.deepseek.com:8443/chat/completions'), false);
+  assert.equal(lib.isDeepSeekOfficialEndpoint('https://api.deepseek.com.evil.test/chat/completions'), false);
+  assert.throws(() => lib.normalizeConfig({ endpoint: 'https://example.test/v1/chat/completions', model: 'deepseek-flash', webSearch: true }),
+    err => err.code === 'CONFIG' && /仅支持 DeepSeek 官方/.test(err.message));
+  assert.throws(() => lib.normalizeConfig({ model: 'deepseek-v4-pro', webSearch: true }),
+    err => err.code === 'CONFIG' && /deepseek-flash/.test(err.message));
+});
+
+test('联网搜索请求：仅开启时携带原生工具并关闭思考，回答提示按需联网核验', () => {
+  const searchCfg = lib.normalizeConfig({ apiKey: 'sk-test' });
+  const messages = lib.buildMessages([], null, null, { webSearch: true });
+  assert.match(messages[0].content, /联网搜索/);
+  assert.match(messages[0].content, /只输出一个合法 JSON/);
+  assert.doesNotMatch(lib.buildMessages([], null, null, { webSearch: false })[0].content, /联网搜索/);
+
+  const body = lib.buildChatRequestBody(searchCfg, messages);
+  assert.equal(body.model, 'deepseek-flash');
+  assert.deepEqual(body.tools, [{ type: 'deepseek_web_search' }]);
+  assert.deepEqual(body.thinking, { type: 'disabled' });
+  assert.equal('temperature' in body, false);
+  assert.equal(body.stream, false);
+  assert.equal('response_format' in body, false);
+
+  const plainCfg = lib.normalizeConfig({ endpoint: 'https://example.test/v1/chat/completions', model: 'm' });
+  const plain = lib.buildChatRequestBody(plainCfg, messages);
+  assert.equal(plain.temperature, 0);
+  assert.equal('tools' in plain, false);
+  assert.equal('thinking' in plain, false);
+  assert.deepEqual(lib.extractSearchUsage({}), { searchRequests: 0, fetchRequests: 0, imageSearchRequests: 0 });
+  assert.deepEqual(lib.extractSearchUsage({ usage: { server_tool_use: { tool_search: 2, tool_fetch: '1', tool_image_search: 3 } } }),
+    { searchRequests: 2, fetchRequests: 1, imageSearchRequests: 3 });
+});
+
+test('联网搜索响应：保留最终 JSON，返回内容并记录官方搜索调用统计', async () => {
+  const cfg = lib.normalizeConfig({ apiKey: 'sk-test', webSearch: true });
+  const messages = lib.buildMessages([], null, null, { webSearch: true });
+  const previous = global.GM_xmlhttpRequest;
+  let captured = null;
+  global.GM_xmlhttpRequest = options => {
+    captured = options;
+    options.onload({
+      status: 200, statusText: 'OK',
+      responseHeaders: 'content-type: application/json\r\nx-request-id: req-search-123',
+      responseText: JSON.stringify({
+        model: 'deepseek-flash',
+        choices: [{
+          finish_reason: 'stop',
+          message: {
+            role: 'assistant', content: '{"answers":[]}', reasoning_content: '', annotation_count: 999,
+            annotations: [{ type: 'url_citation' }], server_tool_calls: [{ id: 's1', type: 'web_search' }]
+          }
+        }],
+        usage: { prompt_tokens: 20, completion_tokens: 5, server_tool_use: { tool_search: 2, tool_fetch: 1 } }
+      })
+    });
+  };
+  try {
+    const result = await lib.browserRequest(cfg, messages);
+    assert.equal(result.content, '{"answers":[]}');
+    assert.equal(result.meta.httpStatus, 200);
+    assert.equal(result.meta.requestId, 'req-search-123');
+    assert.equal(result.meta.gatewayModel, 'deepseek-flash');
+    assert.equal(result.meta.finishReason, 'stop');
+    assert.equal(result.meta.searchRequests, 2);
+    assert.equal(result.meta.fetchRequests, 1);
+    assert.equal(result.meta.serverToolCallCount, 1);
+    assert.equal(result.meta.annotationCount, 1);
+    const sent = JSON.parse(captured.data);
+    assert.deepEqual(sent.tools, [{ type: 'deepseek_web_search' }]);
+    assert.deepEqual(sent.thinking, { type: 'disabled' });
+    assert.equal(captured.url, cfg.endpoint);
+    assert.deepEqual(lib.normalizeRequestReply('旧适配器的纯文本'), { content: '旧适配器的纯文本', meta: {} });
+  } finally {
+    if (previous === undefined) delete global.GM_xmlhttpRequest;
+    else global.GM_xmlhttpRequest = previous;
+  }
+});
+
 test('AI 输出解析接受纯 JSON、代码围栏和附加说明，并校验题型与选项', () => {
   const { doc } = createQuiz(quizHtml(DEFS), DEFS);
   const questions = lib.extractQuestions(doc);
@@ -1227,6 +1323,100 @@ test('面板秒刷复选框：默认不勾选，保存后写入配置，再次�
   lib.createPanel(h2.engine);
   const reopened = h2.doc.getElementById('hust-smartcourse-auto-host').shadowRoot;
   assert.equal(reopened.getElementById('fastVideo').checked, true, '重载页面后应按已保存配置勾选');
+});
+
+test('面板联网搜索开关：默认勾选、模型自动切换、关闭可保存，运行记录默认折叠', t => {
+  const h = createEngineHarness();
+  const previousDocument = global.document;
+  t.after(() => {
+    global.document = previousDocument;
+    try { h.engine.pause('测试清理', 'paused'); } catch (_) {}
+    h.dom.window.close();
+  });
+  global.document = h.doc;
+  lib.createPanel(h.engine);
+  const shadow = h.doc.getElementById('hust-smartcourse-auto-host').shadowRoot;
+  const search = shadow.getElementById('webSearch');
+  const model = shadow.getElementById('model');
+  const save = shadow.getElementById('save');
+  const runLog = shadow.getElementById('runLog');
+  assert.ok(search && model && save && runLog);
+  assert.equal(search.checked, true);
+  assert.equal(model.value, 'deepseek-flash');
+  assert.equal(runLog.tagName, 'DETAILS');
+  assert.equal(runLog.open, false);
+  assert.equal(runLog.querySelector('summary').textContent.includes('运行记录'), true);
+  assert.match(shadow.getElementById('logCount').textContent, /共 \d+ 条/);
+  assert.equal(shadow.getElementById('logs').children.length > 0, true);
+
+  // Explicitly saving an incompatible choice reports why; it must not silently disable search.
+  model.value = 'deepseek-chat';
+  save.click();
+  assert.match(shadow.getElementById('notice').textContent, /deepseek-flash/);
+  assert.equal(h.engine.cfg.model, 'deepseek-flash');
+  assert.equal(h.engine.cfg.webSearch, true);
+
+  search.checked = false;
+  model.value = 'deepseek-chat';
+  save.click();
+  assert.match(shadow.getElementById('notice').textContent, /设置已保存/);
+  assert.equal(h.engine.cfg.webSearch, false);
+  assert.equal(h.engine.cfg.model, 'deepseek-chat');
+  assert.equal(JSON.parse(h.storage.get(lib.CONFIG_KEY)).webSearch, false);
+
+  search.checked = true;
+  search.dispatchEvent(new h.window.Event('change', { bubbles: true }));
+  assert.equal(model.value, 'deepseek-flash', '重新开启搜索时应把旧的 deepseek-chat 自动切到支持搜索的模型');
+  save.click();
+  assert.match(shadow.getElementById('notice').textContent, /设置已保存/);
+  assert.equal(h.engine.cfg.webSearch, true);
+  assert.equal(JSON.parse(h.storage.get(lib.CONFIG_KEY)).webSearch, true);
+  assert.equal(JSON.parse(h.storage.get(lib.CONFIG_KEY)).model, 'deepseek-flash');
+
+  runLog.open = true;
+  h.engine.emit(true);
+  assert.equal(runLog.open, true, '刷新状态不能把用户已展开的运行记录重新折叠');
+});
+
+test('联网搜索引擎链路：官方配置发送工具并记录搜索统计，旧版官方配置自动迁移', async t => {
+  const legacy = createEngineHarness({
+    storage: {
+      [lib.CONFIG_KEY]: JSON.stringify({ endpoint: 'https://api.deepseek.com/chat/completions', model: 'deepseek-chat', apiKey: 'sk-test' })
+    }
+  });
+  t.after(() => { try { legacy.engine.pause('测试清理', 'paused'); } catch (_) {} legacy.dom.window.close(); });
+  assert.equal(legacy.engine.cfg.model, 'deepseek-flash');
+  assert.equal(legacy.engine.cfg.webSearch, true);
+
+  const reply = messages => {
+    const raw = messages.find(m => m.role === 'user').content;
+    const payload = JSON.parse(raw.slice(raw.indexOf('[')));
+    return {
+      content: JSON.stringify({ answers: payload.map(q => ({
+        id: q.id,
+        choices: q.type === '多选题' ? ['C', 'A'] : (q.id === '101' ? ['B'] : (q.id === '103' ? ['A'] : ['B']))
+      })) }),
+      meta: { gatewayModel: 'deepseek-flash', finishReason: 'stop', searchRequests: 2, fetchRequests: 1, imageSearchRequests: 0 }
+    };
+  };
+  const h = createEngineHarness({ reply });
+  t.after(() => { try { h.engine.pause('测试清理', 'paused'); } catch (_) {} h.dom.window.close(); });
+  h.engine.updateConfig({ endpoint: 'https://api.deepseek.com/chat/completions', model: 'deepseek-flash', webSearch: true, apiKey: 'sk-test' });
+  h.engine.running = true;
+  h.engine.runToken = 7;
+  const parsed = await h.engine.requestAnswers(lib.extractQuestions(h.quizDoc), 7);
+  assert.equal(parsed.size, 3);
+  const start = h.engine.diagnostics.find(entry => entry.code === 'AI_REQUEST_START');
+  const received = h.engine.diagnostics.find(entry => entry.code === 'AI_RESPONSE_RECEIVED');
+  const accepted = h.engine.diagnostics.find(entry => entry.code === 'AI_ANSWER_ACCEPTED');
+  assert.equal(start.data.webSearch, true);
+  assert.equal(received.data.searchRequests, 2);
+  assert.equal(received.data.fetchRequests, 1);
+  assert.equal(received.data.gatewayModel, 'deepseek-flash');
+  assert.equal(accepted.data.searchRequests, 2);
+  assert.equal(Object.values(h.counters).includes('sk-test'), false);
+  assert.equal(h.engine.logs.some(entry => /本次联网检索 2 次，读取 1 次/.test(entry.text)), true);
+  assert.equal(JSON.stringify(h.engine.exportDiagnostics()).includes('sk-test'), false);
 });
 
 function fillOnlyQuizBody() {

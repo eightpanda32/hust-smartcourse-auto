@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         HUST SmartCourse 自动学习助手
 // @namespace    local.hust-smartcourse.autostudy
-// @version      1.3.1
-// @description  仅用于 smartcourse.hust.edu.cn：正常播放或可选秒刷视频、AI 作答客观题与填空题、确认原生提交、进入下一节，并保存可导出的脱敏诊断日志。
+// @version      1.4.0
+// @description  仅用于 smartcourse.hust.edu.cn：正常播放或可选秒刷视频、AI（可选官方联网搜索）作答客观题与填空题、确认原生提交、进入下一节，并保存可导出的脱敏诊断日志。
 // @author       eightpanda32 and contributors
 // @license      MIT
 // @homepageURL  https://github.com/eightpanda32/hust-smartcourse-auto
@@ -22,7 +22,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.3.1';
+  const VERSION = '1.4.0';
   const TARGET_HOST = 'smartcourse.hust.edu.cn';
   const TARGET_PREFIX = '/mooc-smartcourse/mycourse/';
   const CONFIG_KEY = 'hust-smartcourse-auto.config.v1';
@@ -36,11 +36,12 @@
 
   const DEFAULT_CONFIG = Object.freeze({
     endpoint: 'https://api.deepseek.com/chat/completions',
-    model: 'deepseek-chat',
+    model: 'deepseek-flash',
     apiKey: '',
     rate: 2,
     mute: true,
     fastVideo: false,
+    webSearch: true,
     maxTokens: 4096,
     answerAttempts: 2,
     quizLoadTimeoutMs: 20000,
@@ -80,6 +81,15 @@
       String(loc.pathname || '').startsWith(TARGET_PREFIX);
   }
 
+  function isDeepSeekOfficialEndpoint(endpoint) {
+    try {
+      const parsed = new URL(cleanText(endpoint));
+      return parsed.protocol === 'https:' && parsed.hostname === 'api.deepseek.com' && !parsed.port;
+    } catch (_) {
+      return false;
+    }
+  }
+
   function normalizeConfig(input) {
     const src = input && typeof input === 'object' ? input : {};
     const endpoint = cleanText(src.endpoint == null ? DEFAULT_CONFIG.endpoint : src.endpoint);
@@ -92,8 +102,19 @@
     if (!/^https?:$/.test(parsed.protocol)) {
       throw new UserFacingError('API 地址必须以 https:// 或 http:// 开头。', 'CONFIG');
     }
-    const model = cleanText(src.model == null ? DEFAULT_CONFIG.model : src.model);
+    let model = cleanText(src.model == null ? DEFAULT_CONFIG.model : src.model);
     if (!model) throw new UserFacingError('模型名称不能为空。', 'CONFIG');
+    const officialSearchEndpoint = isDeepSeekOfficialEndpoint(endpoint);
+    // v1.3.x saved configurations predate webSearch. Upgrade the stock DeepSeek
+    // configuration once, but leave explicitly configured third-party endpoints untouched.
+    if (src.webSearch == null && officialSearchEndpoint && model === 'deepseek-chat') model = 'deepseek-flash';
+    const webSearch = src.webSearch == null ? officialSearchEndpoint : src.webSearch === true;
+    if (webSearch && !officialSearchEndpoint) {
+      throw new UserFacingError('联网搜索仅支持 DeepSeek 官方 HTTPS 接口（api.deepseek.com）。请改用官方接口，或关闭“联网搜索”。', 'CONFIG');
+    }
+    if (webSearch && model !== 'deepseek-flash') {
+      throw new UserFacingError('DeepSeek 联网搜索当前需要使用模型 deepseek-flash。请切换模型，或关闭“联网搜索”。', 'CONFIG');
+    }
     const rate = Number(src.rate == null ? DEFAULT_CONFIG.rate : src.rate);
     const bounded = (value, fallback, min, max) => {
       const n = Number(value);
@@ -107,6 +128,7 @@
       mute: src.mute == null ? DEFAULT_CONFIG.mute : Boolean(src.mute),
       // Opt-in only: older saved configurations and non-boolean values stay in normal playback mode.
       fastVideo: src.fastVideo === true,
+      webSearch,
       maxTokens: Math.round(bounded(src.maxTokens, DEFAULT_CONFIG.maxTokens, 256, 8192)),
       answerAttempts: Math.round(bounded(src.answerAttempts, DEFAULT_CONFIG.answerAttempts, 1, 3)),
       quizLoadTimeoutMs: Math.round(bounded(src.quizLoadTimeoutMs, DEFAULT_CONFIG.quizLoadTimeoutMs, 3000, 120000)),
@@ -124,6 +146,7 @@
       rate: cfg.rate,
       mute: cfg.mute,
       fastVideo: cfg.fastVideo === true,
+      webSearch: cfg.webSearch === true,
       version: VERSION
     };
   }
@@ -254,9 +277,11 @@
 
   // ---------- AI prompt / response validation ----------
 
-  function buildMessages(questions, previousReply, problem) {
+  function buildMessages(questions, previousReply, problem, options) {
+    const searchEnabled = Boolean(options && options.webSearch === true);
     const system = [
-      '你是严谨的课程客观题答题助手。仅根据题目、选项与题干填写最可能的答案。',
+      '你是严谨的课程客观题答题助手。请先依据题目、选项与题干独立判断，填写最可能的答案。',
+      ...(searchEnabled ? ['当前已开启联网搜索。遇到不确定的教材原文、时政、事实或定义时，可先使用联网搜索核验，再给出答案；不要为了迎合搜索结果而改动有依据的答案。'] : []),
       '只输出一个合法 JSON 对象，不要 Markdown 代码块，不要解释。',
       'JSON 格式必须为 {"answers":[{"id":"题目id","choices":["A"]},{"id":"填空题id","blanks":["第1空答案","第2空答案"]}]}。',
       '每个题目 id 必须出现一次。选择题用 choices，其中的字母必须来自该题选项；单选题和判断题恰好一个字母，多选题至少一个字母。',
@@ -1406,6 +1431,47 @@
     try { localStorage.setItem(key, value); } catch (_) { /* ignore */ }
   }
 
+  function buildChatRequestBody(cfg, messages) {
+    const body = {
+      model: cfg.model,
+      messages,
+      max_tokens: cfg.maxTokens,
+      stream: false
+    };
+    if (cfg.webSearch === true) {
+      // The official API enables thinking by default. Our repair turn only sends
+      // the final JSON back (never tool_calls), so disable thinking explicitly.
+      body.thinking = { type: 'disabled' };
+      body.tools = [{ type: 'deepseek_web_search' }];
+    } else {
+      body.temperature = 0;
+    }
+    return body;
+  }
+
+  function extractSearchUsage(payload) {
+    const result = { searchRequests: 0, fetchRequests: 0, imageSearchRequests: 0 };
+    try {
+      const usage = payload && payload.usage && payload.usage.server_tool_use;
+      const count = value => {
+        const n = Number(value);
+        return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+      };
+      result.searchRequests = count(usage && usage.tool_search);
+      result.fetchRequests = count(usage && usage.tool_fetch);
+      result.imageSearchRequests = count(usage && usage.tool_image_search);
+    } catch (_) { /* optional search statistics must never break an answer */ }
+    return result;
+  }
+
+  function normalizeRequestReply(value) {
+    if (typeof value === 'string') return { content: value, meta: {} };
+    if (value && typeof value.content === 'string' && value.meta && typeof value.meta === 'object') {
+      return { content: value.content, meta: value.meta };
+    }
+    throw new UserFacingError('AI 请求适配器返回了无法识别的结果。', 'API_RESPONSE');
+  }
+
   function browserRequest(cfg, messages) {
     return new Promise((resolve, reject) => {
       const startedAt = Date.now();
@@ -1416,6 +1482,7 @@
       } catch (_) { /* normalizeConfig already validates this */ }
       const baseDetails = Object.assign({
         model: cfg.model,
+        webSearch: cfg.webSearch === true,
         requestTimeoutMs: cfg.requestTimeoutMs,
         messageCount: messages.length,
         elapsedMs: 0
@@ -1447,13 +1514,7 @@
       }
       const headers = { 'Content-Type': 'application/json' };
       if (cfg.apiKey) headers.Authorization = 'Bearer ' + cfg.apiKey;
-      const body = JSON.stringify({
-        model: cfg.model,
-        messages,
-        temperature: 0,
-        max_tokens: cfg.maxTokens,
-        stream: false
-      });
+      const body = JSON.stringify(buildChatRequestBody(cfg, messages));
       baseDetails.requestChars = body.length;
       let finished = false;
       const finish = (fn, value) => {
@@ -1505,7 +1566,19 @@
               }, meta)));
               return;
             }
-            finish(resolve, content);
+            const message = payload.choices[0].message;
+            const usage = payload.usage && typeof payload.usage === 'object' ? payload.usage : {};
+            const serverToolCalls = Array.isArray(message.server_tool_calls) ? message.server_tool_calls.length : 0;
+            const answerMeta = Object.assign({
+              gatewayModel: cleanText(payload.model).slice(0, 120),
+              finishReason: cleanText(payload.choices[0].finish_reason).slice(0, 80),
+              promptTokens: Number(usage.prompt_tokens) || 0,
+              completionTokens: Number(usage.completion_tokens) || 0,
+              reasoningChars: typeof message.reasoning_content === 'string' ? message.reasoning_content.length : 0,
+              annotationCount: Array.isArray(message.annotations) ? message.annotations.length : 0,
+              serverToolCallCount: serverToolCalls
+            }, extractSearchUsage(payload));
+            finish(resolve, { content, meta: Object.assign({}, meta, answerMeta) });
           },
           onerror: response => finish(reject, failure('无法连接 AI 接口，请检查网络、API 地址与油猴的跨域授权。', 'NETWORK', {
             stage: 'network_error', httpStatus: Number(response && response.status) || 0,
@@ -1529,7 +1602,7 @@
       this.now = env.now || (() => Date.now());
       let loadedCfg;
       try { loadedCfg = JSON.parse(env.getValue(CONFIG_KEY, '{}')); } catch (_) { loadedCfg = {}; }
-      try { this.cfg = normalizeConfig(Object.assign({}, DEFAULT_CONFIG, loadedCfg || {})); }
+      try { this.cfg = normalizeConfig(loadedCfg || {}); }
       catch (_) { this.cfg = normalizeConfig(DEFAULT_CONFIG); }
       this.diagnostics = this.loadDiagnostics();
       this.diagSession = this.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
@@ -1696,14 +1769,22 @@
 
     updateConfig(input) {
       const wasFastVideo = this.cfg.fastVideo;
-      const next = normalizeConfig(Object.assign({}, this.cfg, input || {}));
+      const patch = Object.assign({}, input || {});
+      if (!Object.prototype.hasOwnProperty.call(patch, 'webSearch')) {
+        // Keep programmatic/legacy partial updates working. The panel always
+        // submits an explicit boolean, so an invalid user choice still errors.
+        const candidateEndpoint = patch.endpoint == null ? this.cfg.endpoint : patch.endpoint;
+        const candidateModel = patch.model == null ? this.cfg.model : patch.model;
+        if (!isDeepSeekOfficialEndpoint(candidateEndpoint) || cleanText(candidateModel) !== 'deepseek-flash') patch.webSearch = false;
+      }
+      const next = normalizeConfig(Object.assign({}, this.cfg, patch));
       this.cfg = next;
       if (wasFastVideo && !next.fastVideo) this.restoreFastVideos(true);
       this.env.setValue(CONFIG_KEY, JSON.stringify(Object.assign({}, next)));
       this.log('设置已保存。', {
         code: 'SETTINGS_SAVED',
         data: {
-          model: next.model, rate: next.rate, mute: next.mute, fastVideo: next.fastVideo, maxTokens: next.maxTokens,
+          model: next.model, webSearch: next.webSearch === true, rate: next.rate, mute: next.mute, fastVideo: next.fastVideo, maxTokens: next.maxTokens,
           answerAttempts: next.answerAttempts, quizLoadTimeoutMs: next.quizLoadTimeoutMs,
           submitTimeoutMs: next.submitTimeoutMs, outcomeTimeoutMs: next.outcomeTimeoutMs,
           requestTimeoutMs: next.requestTimeoutMs, hasApiKey: Boolean(next.apiKey)
@@ -2882,19 +2963,22 @@
         this.phase = 'thinking';
         this.status = 'AI 正在作答（共 ' + questions.length + ' 题，第 ' + attempt + '/' + this.cfg.answerAttempts + ' 次）…';
         this.emit(true);
-        const messages = buildMessages(questions, previousReply, lastError && lastError.message);
+        const messages = buildMessages(questions, previousReply, lastError && lastError.message, { webSearch: this.cfg.webSearch === true });
         const requestStarted = this.now();
         const requestSummary = {
           attempt, maxAttempts: this.cfg.answerAttempts, questionCount: questions.length,
-          model: this.cfg.model, endpoint: this.urlInfo(this.cfg.endpoint),
+          model: this.cfg.model, webSearch: this.cfg.webSearch === true, endpoint: this.urlInfo(this.cfg.endpoint),
           requestTimeoutMs: this.cfg.requestTimeoutMs, maxTokens: this.cfg.maxTokens,
           requestChars: messages.reduce((sum, item) => sum + String(item && item.content || '').length, 0),
           correctionRound: attempt > 1
         };
         this.diag('info', 'AI_REQUEST_START', '开始请求 AI 作答。', requestSummary);
         let reply;
+        let responseMeta;
         try {
-          reply = await this.env.request(this.cfg, messages);
+          const response = normalizeRequestReply(await this.env.request(this.cfg, messages));
+          reply = response.content;
+          responseMeta = response.meta;
         } catch (err) {
           // Network/HTTP errors are user-facing and should not be retried against a paid endpoint automatically.
           if (this.running && token === this.runToken) {
@@ -2909,14 +2993,20 @@
         }
         if (!this.running || token !== this.runToken) return null;
         this.diag('info', 'AI_RESPONSE_RECEIVED', '收到 AI 接口返回内容。', {
-          attempt, elapsedMs: this.now() - requestStarted, replyChars: String(reply || '').length
+          attempt, elapsedMs: this.now() - requestStarted, replyChars: String(reply || '').length,
+          webSearch: this.cfg.webSearch === true, ...responseMeta
         });
         previousReply = reply;
         try {
           const parsed = parseModelOutput(reply, questions);
-          this.log('AI 已返回 ' + questions.length + ' 题的结构化答案。');
+          const searchNote = this.cfg.webSearch === true
+            ? ' 本次联网检索 ' + (Number(responseMeta.searchRequests) || 0) + ' 次，读取 ' + (Number(responseMeta.fetchRequests) || 0) + ' 次。'
+            : '';
+          this.log('AI 已返回 ' + questions.length + ' 题的结构化答案。' + searchNote);
           this.diag('info', 'AI_ANSWER_ACCEPTED', 'AI 返回的结构化答案已通过本地校验。', {
-            attempt, elapsedMs: this.now() - requestStarted, answerCount: parsed.size
+            attempt, elapsedMs: this.now() - requestStarted, answerCount: parsed.size,
+            webSearch: this.cfg.webSearch === true, searchRequests: Number(responseMeta.searchRequests) || 0,
+            fetchRequests: Number(responseMeta.fetchRequests) || 0
           });
           return parsed;
         } catch (err) {
@@ -3029,7 +3119,8 @@
     .save { width: 100%; margin-top: 11px; }
     .hint { color: #7694a0; font-size: 10.5px; margin-top: 7px; line-height: 1.5; }
     .logs { margin-top: 10px; border-top: 1px solid rgba(157, 207, 219, .12); padding-top: 8px; }
-    .logsTitle { color: #819faa; font-size: 10.5px; letter-spacing: .5px; margin-bottom: 5px; }
+    .logs > summary { color: #9ab8c2; font-size: 11px; letter-spacing: .3px; }
+    .logs > summary span { color: #6d929e; font-size: 10.5px; margin-left: 4px; }
     .log { color: #9bb9c2; font-size: 10.5px; white-space: normal; overflow-wrap: anywhere; margin-top: 3px; }
     .log b { color: #6d929e; font-weight: 400; margin-right: 5px; font-variant-numeric: tabular-nums; }
     .diag { margin-top: 10px; border-top: 1px solid rgba(157, 207, 219, .12); padding-top: 8px; }
@@ -3066,10 +3157,11 @@
       '    <div class="row"><div><label>模型<input id="model" type="text" spellcheck="false" autocomplete="off"></label></div><div><label>API Key（仅保存到本机）<input id="apikey" type="password" spellcheck="false" autocomplete="off"></label></div></div>',
       '    <div class="row"><div><label>视频倍速（使用平台支持的值）<select id="rate"><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label></div><div><label>&nbsp;</label><label class="checks"><input id="mute" type="checkbox">静音播放</label></div></div>',
       '    <label class="checks fastcheck"><input id="fastVideo" type="checkbox">秒刷模式（可选，视频不实际播放，不产生学习时长）</label>',
+      '    <label class="checks searchcheck"><input id="webSearch" type="checkbox">联网搜索（DeepSeek 官方接口，按需检索核验）</label>',
       '    <button class="ghost save" id="save">保存设置</button>',
-      '    <div class="hint">Key 仅存储在油猴脚本的本地存储，不会写入日志。请使用你有权访问的 AI 服务。默认仍是真实播放；开启“秒刷模式”后会尝试模拟视频结束并调用平台完成回调，不保证平台确认，也不代表已真实学习。是否可用取决于账号和平台规则；遇验证码、人脸识别或平台异常弹窗会暂停。</div>',
+      '    <div class="hint">Key 仅存储在油猴脚本的本地存储，不会写入日志。请使用你有权访问的 AI 服务。联网搜索默认开启，仅支持 DeepSeek 官方接口（api.deepseek.com）的 deepseek-flash 模型；是否实际检索由模型按需决定，接口不支持或请求失败时仍会按普通 AI 错误暂停，可关闭后改用兼容接口。默认仍是真实播放；开启“秒刷模式”后会尝试模拟视频结束并调用平台完成回调，不保证平台确认，也不代表已真实学习。是否可用取决于账号和平台规则；遇验证码、人脸识别或平台异常弹窗会暂停。</div>',
       '  </details>',
-      '  <div class="logs"><div class="logsTitle">运行记录</div><div id="logs"></div></div>',
+      '  <details class="logs" id="runLog"><summary>运行记录<span id="logCount"></span></summary><div id="logs"></div></details>',
       '  <div class="diag"><div class="diagTitle">诊断日志 <span id="diagCount"></span></div>',
       '    <div class="diagActions"><button class="ghost mini" id="copyDiag">复制诊断日志</button><button class="ghost mini" id="downloadDiag">下载诊断日志</button><button class="ghost mini" id="clearDiag">清空</button></div>',
       '    <div class="hint">超时后先复制或下载日志。记录答题阶段、AI 接口状态、提交确认框及平台判分；不含 API Key。</div>',
@@ -3086,10 +3178,12 @@
     const rate = $('rate');
     const mute = $('mute');
     const fastVideo = $('fastVideo');
+    const webSearch = $('webSearch');
     const status = $('status');
     const detail = $('detail');
     const dot = $('dot');
     const logs = $('logs');
+    const logCount = $('logCount');
     const notice = $('notice');
     const startBtn = $('start');
     const diagCount = $('diagCount');
@@ -3105,6 +3199,7 @@
       rate.value = String(cfg.rate);
       mute.checked = Boolean(cfg.mute);
       fastVideo.checked = cfg.fastVideo === true;
+      webSearch.checked = cfg.webSearch === true;
       apikey.value = '';
       apikey.placeholder = cfg.hasApiKey ? '已保存；留空表示不修改' : '填入 API Key';
     }
@@ -3116,7 +3211,8 @@
           model: model.value,
           rate: Number(rate.value),
           mute: mute.checked,
-          fastVideo: fastVideo.checked
+          fastVideo: fastVideo.checked,
+          webSearch: webSearch.checked
         };
         if (apikey.value.trim()) input.apiKey = apikey.value.trim();
         const saved = engine.updateConfig(input);
@@ -3139,6 +3235,7 @@
       logs.textContent = '';
       diagCount.textContent = '（' + state.diagnosticCount + ' 条）';
       const recent = state.logs.slice(-7);
+      logCount.textContent = state.logs.length ? '（显示最近 ' + recent.length + ' 条 / 共 ' + state.logs.length + ' 条）' : '（暂无）';
       for (const entry of recent) {
         const row = document.createElement('div');
         row.className = 'log';
@@ -3166,6 +3263,9 @@
       }
     });
     $('save').addEventListener('click', () => saveSettings(true));
+    webSearch.addEventListener('change', () => {
+      if (webSearch.checked && model.value.trim() === 'deepseek-chat') model.value = 'deepseek-flash';
+    });
     $('copyDiag').addEventListener('click', async () => {
       try {
         const text = engine.exportDiagnostics();
@@ -3291,9 +3391,14 @@
     cleanText,
     UserFacingError,
     isTargetLocation,
+    isDeepSeekOfficialEndpoint,
     normalizeConfig,
     publicConfig,
     buildMessages,
+    buildChatRequestBody,
+    extractSearchUsage,
+    normalizeRequestReply,
+    browserRequest,
     parseModelOutput,
     safeFrameDocument,
     collectDocuments,

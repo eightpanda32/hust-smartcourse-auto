@@ -37,8 +37,10 @@ function quizHtml(defs) {
       const letter = String.fromCharCode(65 + i);
       const spanClass = d.handler === 'multi' ? 'num_option_dx' : 'num_option';
       const handler = d.handler === 'multi' ? 'addMultipleChoice(this);' : 'addChoice(this);';
+      // 超星判断题的界面标号是 A/B，但原生 addChoice 写入隐藏字段的值是 true/false。
+      const nativeValue = d.type === 3 ? (i === 0 ? 'true' : 'false') : letter;
       return '<li class="font-cxsecret before-after choice' + d.qid + '" onclick="' + handler + '" qid="' + d.qid + '" qtype="' + d.type + '" role="' + (d.handler === 'multi' ? 'checkbox' : 'radio') + '" aria-label="' + letter + ' ' + text + '" aria-checked="false">' +
-        '<span class="' + spanClass + '" data="' + letter + '">' + letter + '</span>' +
+        '<span class="' + spanClass + '" data="' + nativeValue + '">' + letter + '</span>' +
         '<a class="after">' + letter + '. ' + text + '</a></li>';
     }).join('');
     return '<div class="TiMu" role="listitem"><div class="Zy_TItle"><i class="fontLabel">【' + d.label + '】' + d.stem + '（2.0分）</i></div>' +
@@ -183,7 +185,7 @@ test('填答使用页面原生点击，更新选项与隐藏字段；会纠正�
   lib.applyAnswers(doc, questions, answers);
   assert.equal(doc.getElementById('answer101').value, 'B');
   assert.equal(lib.normalizeAnswerString(doc.getElementById('answer102').value), 'AC');
-  assert.equal(doc.getElementById('answer103').value, 'B');
+  assert.equal(doc.getElementById('answer103').value, 'false');
   assert.deepEqual(lib.currentSelected(questions[1]), ['A', 'C']);
   assert.equal(doc.querySelectorAll('.check_answer').length, 2);
   assert.equal(doc.querySelectorAll('.check_answer_dx').length, 2);
@@ -193,6 +195,38 @@ test('填答使用页面原生点击，更新选项与隐藏字段；会纠正�
   // A corrupted hidden field must be detected instead of silently submitting.
   doc.getElementById('answer103').value = '';
   assert.throws(() => lib.applyAnswers(doc, questions, answers), /填答校验未通过/);
+});
+
+test('真实判断题语义：A/B 对应 true/false，不把 FALSE 当字母串排序成 AEFLS', () => {
+  const judgeDefs = [DEFS[2]];
+  const { doc } = createQuiz(quizHtml(judgeDefs), judgeDefs);
+  const questions = lib.extractQuestions(doc);
+  assert.deepEqual(questions[0].options.map(o => ({ letter: o.letter, text: o.text, nativeValue: o.nativeValue })), [
+    { letter: 'A', text: '正确', nativeValue: 'true' },
+    { letter: 'B', text: '错误', nativeValue: 'false' }
+  ]);
+  const answers = new Map([['103', ['B']]]);
+  lib.applyAnswers(doc, questions, answers);
+  assert.equal(doc.getElementById('answer103').value, 'false');
+  assert.deepEqual(lib.currentSelected(questions[0]), ['B']);
+  // 再次执行不能把已选的 B 反选；重新提取题目后也应保持同样的判定。
+  lib.applyAnswers(doc, lib.extractQuestions(doc), answers);
+  assert.equal(doc.getElementById('answer103').value, 'false');
+  assert.deepEqual(lib.currentSelected(questions[0]), ['B']);
+  // A（对）对应的隐藏值同样是原生 true，而不是界面字母 A。
+  lib.applyAnswers(doc, lib.extractQuestions(doc), new Map([['103', ['A']]]));
+  assert.equal(doc.getElementById('answer103').value, 'true');
+  // 如果选项与隐藏值不一致，保留原始值供诊断，不再显示误排序后的 AEFLS。
+  doc.getElementById('answer103').value = 'false';
+  assert.throws(
+    () => lib.applyAnswers(doc, lib.extractQuestions(doc), new Map([['103', ['A']]])),
+    err => err.code === 'QUIZ_FILL' &&
+      /页面答案为“false”，期望“true”/.test(err.message) &&
+      err.details.phase === 'verify-choice' &&
+      err.details.qid === '103' &&
+      err.details.typeCode === 3 &&
+      err.details.hiddenOk === false
+  );
 });
 
 test('可选真实答题快照：提取题目的题干/选项，并用原站 addChoice 完成填答', t => {
@@ -441,7 +475,7 @@ test('全链路引擎：真实播放调用→AI 作答→原生选点→提交�
   assert.equal(h.cardsDoc.getElementById('quizTask').classList.contains('ans-job-finished'), true);
   assert.equal(h.quizDoc.getElementById('answer101').value, 'B');
   assert.equal(h.quizDoc.getElementById('answer102').value, 'AC');
-  assert.equal(h.quizDoc.getElementById('answer103').value, 'A');
+  assert.equal(h.quizDoc.getElementById('answer103').value, 'true');
   const key = h.engine.ledgerKeyFor('work-101', h.doc, h.cardsDoc);
   assert.equal(h.engine.ledger[key].stage, 'done');
   assert.equal(h.storage.get(lib.RESUME_KEY), '1');
@@ -495,7 +529,7 @@ test('真实诊断日志层级：work 外层 iframe 无题目时，只在本任�
   assert.equal(h.counters.cancel, 0);
   assert.equal(h.quizDoc.getElementById('answer101').value, 'B');
   assert.equal(h.quizDoc.getElementById('answer102').value, 'AC');
-  assert.equal(h.quizDoc.getElementById('answer103').value, 'A');
+  assert.equal(h.quizDoc.getElementById('answer103').value, 'true');
   // The decoy in another (previous) task frame must remain untouched.
   assert.equal(staleQuizDoc.getElementById('answer999').value, '');
   assert.equal(staleQuizDoc.querySelectorAll('.check_answer').length, 0);

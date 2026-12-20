@@ -1,4 +1,4 @@
-# HUST SmartCourse 自动学习助手（v1.3.0）
+# HUST SmartCourse 自动学习助手（v1.3.1）
 
 ## 注意：本插件完全使用DeepseekAI生成。
 
@@ -18,7 +18,7 @@
 
 1. 在 Chrome / Edge 安装 [Tampermonkey](https://www.tampermonkey.net/)。
 2. 新建脚本并粘贴 [src/hust-smartcourse-auto.user.js](src/hust-smartcourse-auto.user.js) 的完整内容，或在 Tampermonkey 中打开[原始安装地址](https://raw.githubusercontent.com/eightpanda32/hust-smartcourse-auto/main/src/hust-smartcourse-auto.user.js)。
-3. 登录智慧课程平台，进入目标课程的学习页，确认右下角出现 **HUST SmartCourse 自动学习助手 v1.3.0**。
+3. 登录智慧课程平台，进入目标课程的学习页，确认右下角出现 **HUST SmartCourse 自动学习助手 v1.3.1**。
 4. 在面板中填写 API Key（默认接口为 `https://api.deepseek.com/chat/completions`，模型为 `deepseek-chat`），保存后即可使用。也可使用其它兼容 Chat Completions 的 HTTPS 接口；自定义接口需要油猴跨域授权。
 
 API Key 只保存在本机 Tampermonkey 存储中，不会写入日志或提交到仓库。AI 请求会把题干和选项发送给你配置的模型服务。
@@ -28,7 +28,7 @@ API Key 只保存在本机 Tampermonkey 存储中，不会写入日志或提交�
 - **正常模式**：默认使用真实 `<video>` 播放，可在面板调整倍速（1 / 1.25 / 1.5 / 2）和静音。
 - **秒刷模式**：展开“接口与播放设置”，勾选“秒刷模式（可选，视频不实际播放，不产生学习时长）”，保存后点击“开始自动学习”。取消勾选并保存可恢复真实播放。
 - **首次使用建议**：先选一节普通课程观察；不要与其它刷课脚本同时启用；运行中不要刷新或关闭课程页。
-- **遇到超时**：在面板下载诊断日志。常见事件有 `TASK_PLAN`（本章任务与跳过原因）、`QUIZ_FILL_START` / `QUIZ_FILLED` / `QUIZ_FILL_ERROR`（填空题写入与回读）、`FAST_VIDEO_WARMUP` / `FAST_VIDEO_WAITING`（视频加载是否就绪）、`FAST_VIDEO_TRIGGERED`、`FAST_VIDEO_CONFIRMED` 和 `FAST_VIDEO_NOT_READY`。日志可能包含课程文字，请只交给可信的人。
+- **遇到超时**：在面板下载诊断日志。常见事件有 `TASK_PLAN`（本章任务与跳过原因）、`QUIZ_FILL_START` / `QUIZ_FILLED` / `QUIZ_FILL_ERROR`（答案写入与回读校验）、`FAST_VIDEO_WARMUP` / `FAST_VIDEO_WAITING`（视频加载是否就绪）、`FAST_VIDEO_TRIGGERED`、`FAST_VIDEO_CONFIRMED` 和 `FAST_VIDEO_NOT_READY`。日志可能包含课程文字，请只交给可信的人。
 
 ### 秒刷模式限制
 
@@ -44,7 +44,7 @@ npm test
 npm run check
 ```
 
-当前包含 **33 项离线回归测试**，使用 Node.js 内置测试运行器和 jsdom 模拟播放器、任务卡、弹窗、UEditor 与 AI 响应；其中 2 项可选的真实页面快照测试默认跳过，可通过环境变量 `HUST_OFFLINE_WORK_HTML`、`HUST_OFFLINE_FILL_HTML` 提供本地快照运行。离线测试不代表真实平台端到端测试；请勿在仓库中提交账号、API Key、诊断日志或课程私人数据。
+当前包含 **34 项离线回归测试**，使用 Node.js 内置测试运行器和 jsdom 模拟播放器、任务卡、弹窗、UEditor 与 AI 响应；其中 2 项可选的真实页面快照测试默认跳过，可通过环境变量 `HUST_OFFLINE_WORK_HTML`、`HUST_OFFLINE_FILL_HTML` 提供本地快照运行。离线测试不代表真实平台端到端测试；请勿在仓库中提交账号、API Key、诊断日志或课程私人数据。
 
 ## 许可与致谢
 

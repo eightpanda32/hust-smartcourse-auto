@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HUST SmartCourse 自动学习助手
 // @namespace    local.hust-smartcourse.autostudy
-// @version      1.3.0
+// @version      1.3.1
 // @description  仅用于 smartcourse.hust.edu.cn：正常播放或可选秒刷视频、AI 作答客观题与填空题、确认原生提交、进入下一节，并保存可导出的脱敏诊断日志。
 // @author       eightpanda32 and contributors
 // @license      MIT
@@ -22,7 +22,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.3.0';
+  const VERSION = '1.3.1';
   const TARGET_HOST = 'smartcourse.hust.edu.cn';
   const TARGET_PREFIX = '/mooc-smartcourse/mycourse/';
   const CONFIG_KEY = 'hust-smartcourse-auto.config.v1';
@@ -967,14 +967,25 @@
     return getTasks(cardsDoc).find(task => task.jobid === jobid) || null;
   }
 
-  function getOptionLetter(li) {
+  function getOptionNativeValue(li) {
     const label = li.querySelector('.num_option_dx, .num_option');
-    let letter = '';
+    let value = '';
     if (label) {
-      letter = cleanText(label.getAttribute('data') || label.getAttribute('data-value') || label.getAttribute('aria-label'));
+      value = cleanText(label.getAttribute('data') || label.getAttribute('data-value') || label.getAttribute('aria-label'));
     }
-    if (!letter) letter = cleanText(li.getAttribute('data') || li.getAttribute('aria-label'));
-    const m = letter.match(/^[A-Za-z]/);
+    if (!value) value = cleanText(li.getAttribute('data') || li.getAttribute('aria-label'));
+    return value;
+  }
+
+  function getOptionLetter(li, typeCode) {
+    const value = getOptionNativeValue(li);
+    // 判断题在页面上显示为 A（对）/ B（错），但超星 addChoice 写入隐藏字段的
+    // 原生值是 true / false。对 AI 仍用可读的 A/B，对隐藏字段则比较原生值。
+    if (typeCode === 3) {
+      if (/^true$/i.test(value)) return 'A';
+      if (/^false$/i.test(value)) return 'B';
+    }
+    const m = value.match(/^[A-Za-z]/);
     return m ? m[0].toUpperCase() : '';
   }
 
@@ -1102,10 +1113,10 @@
         // The hidden answer type and every option's native handler must agree.
         // A mismatch is treated as an unsupported interaction instead of guessing how to fill it.
         if (kind !== 'unsupported' && liKind !== kind) kind = 'unsupported';
-        const letter = getOptionLetter(li);
+        const letter = getOptionLetter(li, typeCode);
         if (!letter || letters.has(letter)) throw new QuizFormatError('第 ' + (index + 1) + ' 题的选项字母缺失或重复。', 'QUIZ_FORMAT');
         letters.add(letter);
-        options.push({ letter, text: getOptionText(li, letter, typeLabel), el: li });
+        options.push({ letter, text: getOptionText(li, letter, typeLabel), nativeValue: getOptionNativeValue(li), el: li });
       }
       const lettersKey = options.map(o => o.letter).sort().join('');
       const stemForId = stem + '\u0000' + options.map(o => o.letter + ':' + o.text).join('\u0001') + '\u0000' + typeCode;
@@ -1132,6 +1143,28 @@
 
   function normalizeAnswerString(value) {
     return String(value == null ? '' : value).toUpperCase().replace(/[^A-Z]/g, '').split('').sort().join('');
+  }
+
+  function normalizeOptionValue(value, typeCode) {
+    const raw = String(value == null ? '' : value).trim();
+    // 不能把判断题的 false 当字母串处理：去掉非字母再排序会变成 AEFLS。
+    return typeCode === 3 ? raw.toUpperCase() : normalizeAnswerString(raw);
+  }
+
+  function inspectChoiceAnswer(q, wanted) {
+    const expected = wanted.slice().sort();
+    const actual = currentSelected(q);
+    const domOk = actual.length === expected.length && actual.every((v, i) => v === expected[i]);
+    const picked = new Set(wanted);
+    const expectedHidden = q.options
+      .filter(option => picked.has(option.letter))
+      .map(option => String(option.nativeValue == null ? '' : option.nativeValue).trim())
+      .sort((a, b) => normalizeOptionValue(a, q.typeCode).localeCompare(normalizeOptionValue(b, q.typeCode)))
+      .join('');
+    const hiddenRaw = String(q.answerInput.value == null ? '' : q.answerInput.value).trim();
+    const hiddenOk = Boolean(expectedHidden) &&
+      normalizeOptionValue(hiddenRaw, q.typeCode) === normalizeOptionValue(expectedHidden, q.typeCode);
+    return { ok: domOk && hiddenOk, actual, expected, domOk, hiddenRaw, expectedHidden, hiddenOk };
   }
 
   function fillHtmlFromText(value) {
@@ -1282,13 +1315,19 @@
           }
         }
       }
-      const actual = currentSelected(q);
-      const hidden = normalizeAnswerString(q.answerInput.value);
-      const expected = wanted.slice().sort();
-      const domOk = actual.length === expected.length && actual.every((v, i) => v === expected[i]);
-      const hiddenOk = hidden === expected.join('');
-      if (!domOk || !hiddenOk) {
-        throw new UserFacingError('第 ' + (q.index + 1) + ' 题填答校验未通过（页面答案为“' + (hidden || '空') + '”），已停止提交。', 'QUIZ_FILL');
+      const checked = inspectChoiceAnswer(q, wanted);
+      if (!checked.ok) {
+        throw new UserFacingError(
+          '第 ' + (q.index + 1) + ' 题填答校验未通过（页面答案为“' + (checked.hiddenRaw || '空') +
+          '”，期望“' + (checked.expectedHidden || '空') + '”），已停止提交。',
+          'QUIZ_FILL',
+          {
+            phase: 'verify-choice', qid: q.qid, questionIndex: q.index, typeCode: q.typeCode,
+            selected: checked.actual, expected: checked.expected,
+            hiddenRaw: checked.hiddenRaw.slice(0, 120), expectedHidden: checked.expectedHidden.slice(0, 120),
+            domOk: checked.domOk, hiddenOk: checked.hiddenOk
+          }
+        );
       }
     }
     if (questions.some(q => q.kind === 'fill')) return fillBlankQuestions(doc, questions, answerMap);
@@ -2729,11 +2768,8 @@
           verifyFillAnswers(verifyDoc, q, answers.get(q.qid));
           continue;
         }
-        const freshSelected = (() => {
-          try { return currentSelected(q); } catch (_) { return []; }
-        })();
-        const desired = answers.get(q.qid).slice().sort();
-        if (freshSelected.length !== desired.length || !freshSelected.every((v, i) => v === desired[i])) {
+        const fresh = inspectChoiceAnswer(q, answers.get(q.qid));
+        if (!fresh.ok) {
           throw new UserFacingError('提交前二次校验发现第 ' + (q.index + 1) + ' 题选项发生变化，已停止。', 'QUIZ_FILL');
         }
       }
